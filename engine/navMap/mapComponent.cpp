@@ -67,7 +67,9 @@ CONSOLE_VAR(float, kObjectRotationChangeToReport_deg, "MapComponent", 10.0f);
 CONSOLE_VAR(float, kObjectPositionChangeToReport_mm, "MapComponent", 5.0f);
 
 // kNeverMergeOldMaps: if set to false, we only relocalize if the robot is in the same world origin as the previous map
-CONSOLE_VAR(bool, kMergeOldMaps, "MapComponent", false);
+// WireOS/vector-brain: default true so the robot keeps maps from earlier origins (e.g. before being picked up)
+// and merges them back when it relocalizes, instead of deleting them as zombies.
+CONSOLE_VAR(bool, kMergeOldMaps, "MapComponent", true);
 
 // kRobotRotationChangeToReport_deg: if the rotation of the robot changes by this much, memory map will be notified
 CONSOLE_VAR(float, kRobotRotationChangeToReport_deg, "MapComponent", 20.0f);
