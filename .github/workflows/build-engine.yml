@@ -1,0 +1,58 @@
+name: Build engine
+
+# Compiles the WireOS /anki engine (wire-os-victor) with the repo's own Docker builder,
+# the same thing ./build/build-v.sh does locally. No secrets, no deploys.
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Restore ccache and Go caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/cache/ccache
+            build/cache/go
+          key: engine-${{ hashFiles('build/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            engine-${{ hashFiles('build/Dockerfile') }}-
+
+      # build-v.sh runs `docker run -it`, which needs a terminal; `script` provides one.
+      - name: Build
+        run: script -qefc "./build/build-v.sh" /dev/null
+
+      - name: Show build outputs
+        if: success()
+        run: |
+          ls -l _build/vicos/Release/dist/lib/libcozmo_engine.so
+          ls -l _build/vicos/Release/bin | head -40
+
+      - name: Upload engine binaries
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vicos-release-engine
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            _build/vicos/Release/dist/lib/libcozmo_engine.so
+            _build/vicos/Release/bin/vic-*
