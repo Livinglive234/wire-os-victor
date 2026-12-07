@@ -2,10 +2,13 @@
   "behaviorID": "PossibleUnintentionalPerformance",
   "behaviorClass": "PossiblePerformance",
 
-  "cooldown_hours": 0.05,  // TEMP: 
+  // vector-brain: the shipped values were Anki's TEMP test settings (3 minute cooldown, 70% chance every
+  // 36 seconds), so whenever he saw a face he did the loose-pixel / binary-eyes glitch constantly.
+  // Now: at most once per 4 hours, with a 50% chance each time it re-rolls (every 15 minutes).
+  "cooldown_hours": 4.0,
 
-  "probability": 0.7, // TEMP: 
-  "period_hours": 0.01, // TEMP: 
-  
+  "probability": 0.5,
+  "period_hours": 0.25,
+
   "animTrigger": "UnintentionalPerformance"
 }
