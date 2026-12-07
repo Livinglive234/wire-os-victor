@@ -48,6 +48,8 @@
 
 #include "opencv2/imgproc/imgproc.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <numeric>
 
 #define LOG_CHANNEL "MapComponent"
@@ -70,6 +72,15 @@ CONSOLE_VAR(float, kObjectPositionChangeToReport_mm, "MapComponent", 5.0f);
 // WireOS/vector-brain: default true so the robot keeps maps from earlier origins (e.g. before being picked up)
 // and merges them back when it relocalizes, instead of deleting them as zombies.
 CONSOLE_VAR(bool, kMergeOldMaps, "MapComponent", true);
+
+// vector-brain: accept map cells pushed over the web socket ("navmap" module, data.type == "ImportMap").
+// NOTE: the web socket has no authentication, so anyone on the robot's LAN can feed the map. Turn this off
+// (console var or here) if that matters on your network.
+CONSOLE_VAR(bool, kAllowMapImport,       "MapComponent.Import", true);
+// how many imported cells are inserted per engine tick (keeps ticks short)
+CONSOLE_VAR(int,  kImportCellsPerTick,   "MapComponent.Import", 150);
+// refuse to queue more than this many pending cells
+CONSOLE_VAR(int,  kImportMaxQueuedCells, "MapComponent.Import", 30000);
 
 // kRobotRotationChangeToReport_deg: if the rotation of the robot changes by this much, memory map will be notified
 CONSOLE_VAR(float, kRobotRotationChangeToReport_deg, "MapComponent", 20.0f);
@@ -112,6 +123,33 @@ MemoryMapTypes::EContentType ObjectTypeToMemoryMapContentType(ObjectType type, b
 }
 
 const char* const kWebVizModuleName = "navmap";
+
+// vector-brain: parse {"type":"ImportMap","cells":[[x,y,size,kind],...]} into cells, dropping anything invalid.
+void ParseImportedCells(const Json::Value& data, std::vector<MapComponent::ImportedCell>& out)
+{
+  constexpr float kMaxCoord_mm = 20000.f;
+  constexpr float kMaxCellSize_mm = 1300.f;
+  const Json::Value& cells = data["cells"];
+  if (!cells.isArray()) {
+    return;
+  }
+  out.reserve(cells.size());
+  for (const auto& c : cells) {
+    if (!c.isArray() || c.size() != 4 || !c[0].isNumeric() || !c[1].isNumeric() ||
+        !c[2].isNumeric() || !c[3].isNumeric()) {
+      continue;
+    }
+    const float x = c[0].asFloat();
+    const float y = c[1].asFloat();
+    const float size = c[2].asFloat();
+    const int kind = c[3].asInt();
+    if (!(std::fabs(x) < kMaxCoord_mm) || !(std::fabs(y) < kMaxCoord_mm) ||
+        !(size > 0.f) || !(size <= kMaxCellSize_mm) || kind < 0 || kind > 2) {
+      continue;
+    }
+    out.push_back({x, y, size, static_cast<uint8_t>(kind)});
+  }
+}
 
 decltype(auto) GetChargerRegion(const Pose3d& poseWRTRoot) 
 {
@@ -311,6 +349,13 @@ void MapComponent::InitDependent(Vector::Robot* robot, const RobotCompMap& depen
     auto* webService = _robot->GetContext()->GetWebService();
     if( webService != nullptr ) {
       auto onData = [this](const Json::Value& data, const std::function<void(const Json::Value&)>& sendFunc) {
+        if (kAllowMapImport && data["type"].isString() && data["type"].asString() == "ImportMap") {
+          std::vector<ImportedCell> cells;
+          ParseImportedCells(data, cells);
+          LOG_INFO("MapComponent.ImportMap.Received", "%zu valid cells", cells.size());
+          QueueImportedCells(std::move(cells));
+          return;
+        }
         _webMessageDirty = true;
       };
       _eventHandles.emplace_back( webService->OnWebVizData( kWebVizModuleName ).ScopedSubscribe( onData ) );
@@ -334,11 +379,68 @@ void MapComponent::HandleMessage(const ExternalInterface::SetMemoryMapBroadcastF
 
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+void MapComponent::QueueImportedCells(std::vector<ImportedCell>&& cells)
+{
+  std::lock_guard<std::mutex> lock(_importMutex);
+  const size_t room = (_importQueue.size() < static_cast<size_t>(kImportMaxQueuedCells))
+                        ? static_cast<size_t>(kImportMaxQueuedCells) - _importQueue.size() : 0;
+  if (cells.size() > room) {
+    LOG_WARNING("MapComponent.ImportMap.QueueFull", "dropping %zu of %zu cells", cells.size() - room, cells.size());
+    cells.resize(room);
+  }
+  _importQueue.insert(_importQueue.end(), cells.begin(), cells.end());
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+void MapComponent::ApplyImportedCells()
+{
+  std::vector<ImportedCell> batch;
+  {
+    std::lock_guard<std::mutex> lock(_importMutex);
+    const size_t n = std::min(_importQueue.size(), static_cast<size_t>(std::max(0, static_cast<int>(kImportCellsPerTick))));
+    batch.assign(_importQueue.begin(), _importQueue.begin() + n);
+    _importQueue.erase(_importQueue.begin(), _importQueue.begin() + n);
+  }
+  if (batch.empty()) {
+    return;
+  }
+
+  const RobotTimeStamp_t now = _robot->GetLastMsgTimestamp();
+  bool changed = false;
+  for (const auto& c : batch) {
+    const float h = 0.5f * c.size;
+    // counter-clockwise, like the other polygons built in this file
+    const FastPolygon cell({ Point2f(c.x - h, c.y - h), Point2f(c.x + h, c.y - h),
+                             Point2f(c.x + h, c.y + h), Point2f(c.x - h, c.y + h) });
+    const MemoryMapTypes::MemoryMapRegion region(cell);
+    // Insert() only replaces existing content where CanOverrideSelfWithContent allows it, so imported
+    // free space cannot erase live cliffs/obstacles, and imported cliffs never replace existing cliffs.
+    switch (c.kind) {
+      case 0:
+        changed |= GetCurrentMemoryMap()->Insert(region, MemoryMapData(MemoryMapTypes::EContentType::ClearOfObstacle, now));
+        break;
+      case 1:
+        changed |= GetCurrentMemoryMap()->Insert(region, MemoryMapData(MemoryMapTypes::EContentType::ObstacleUnrecognized, now));
+        break;
+      case 2:
+        changed |= GetCurrentMemoryMap()->Insert(
+          region, MemoryMapData_Cliff(Pose3d(Radians(0.f), Z_AXIS_3D(), Point3f(c.x, c.y, 0.f)), now));
+        break;
+      default:
+        break;
+    }
+  }
+  UpdateBroadcastFlags(changed);
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 void MapComponent::UpdateDependent(const RobotCompMap& dependentComps)
 {
   auto currentNavMemoryMap = GetCurrentMemoryMap();
   if (currentNavMemoryMap)
   {
+    ApplyImportedCells();
+
     // check for object timeouts in navMap
     TimeoutObjects();
 

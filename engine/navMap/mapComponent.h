@@ -31,6 +31,9 @@
 #include <string>
 #include <list>
 #include <map>
+#include <deque>
+#include <mutex>
+#include <vector>
 
 namespace Anki {
 namespace Vector {
@@ -157,6 +160,18 @@ public:
   // template for all events we subscribe to
   template<typename T>
   void HandleMessage(const T& msg);
+
+  // vector-brain: cells pushed in from outside (a server that remembers maps between sessions).
+  // Coordinates are mm in the robot's CURRENT world origin frame; the sender is responsible for
+  // transforming its stored map into that frame. kind: 0 = free, 1 = obstacle, 2 = cliff.
+  struct ImportedCell {
+    float x;
+    float y;
+    float size;
+    uint8_t kind;
+  };
+  // Thread-safe: may be called from the web service callback. Cells are applied gradually in UpdateDependent.
+  void QueueImportedCells(std::vector<ImportedCell>&& cells);
   
 private:
   std::shared_ptr<INavMap> GetCurrentMemoryMapHelper() const;
@@ -179,6 +194,9 @@ private:
 
   // search the navMap and remove any nodes that have exceeded their timeout period
   void TimeoutObjects();
+
+  // insert a bounded batch of queued imported cells into the current map
+  void ApplyImportedCells();
   
   void SendDASInfoAboutMap(const PoseOriginID_t& mapOriginID) const;
 
@@ -240,6 +258,10 @@ private:
 
   // config variable for conditionally enabling/disabling prox obstacles in planning
   bool                            _enableProxCollisions;
+
+  // vector-brain: map cells waiting to be inserted (see QueueImportedCells)
+  std::mutex                      _importMutex;
+  std::deque<ImportedCell>        _importQueue;
 };
 
 }
