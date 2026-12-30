@@ -74,9 +74,9 @@ CONSOLE_VAR(float, kObjectPositionChangeToReport_mm, "MapComponent", 5.0f);
 CONSOLE_VAR(bool, kMergeOldMaps, "MapComponent", true);
 
 // vector-brain: accept map cells pushed over the web socket ("navmap" module, data.type == "ImportMap").
-// NOTE: the web socket has no authentication, so anyone on the robot's LAN can feed the map. Turn this off
-// (console var or here) if that matters on your network.
-CONSOLE_VAR(bool, kAllowMapImport,       "MapComponent.Import", true);
+// NOTE: the web socket has no authentication, so anyone on the robot's LAN can feed the map while this is on.
+// Off by default; vector-brain turns it on (console var "AllowMapImport") only while it pushes a map.
+CONSOLE_VAR(bool, kAllowMapImport,       "MapComponent.Import", false);
 // how many imported cells are inserted per engine tick (keeps ticks short)
 CONSOLE_VAR(int,  kImportCellsPerTick,   "MapComponent.Import", 150);
 // refuse to queue more than this many pending cells
